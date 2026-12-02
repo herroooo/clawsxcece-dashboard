@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useMemo } from "react";
 
 interface CalendlyBooking {
   id: string;
@@ -14,6 +14,21 @@ interface CalendlyBooking {
 
 const GOOGLE_SHEET_CSV_URL =
   "https://docs.google.com/spreadsheets/d/e/2PACX-1vR6vmPLxraM66uC_0Fv1mruHiCQ2j8Vq0YlTAviS--6L_fLjuCRpq--XZYxNppQpxta1qI_0RJ1A8TA/pub?output=csv";
+
+const MONTH_NAMES = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
 
 // Parses CSV text safely even when cells contain newlines or commas inside quotes
 function parseCSV(text: string): string[][] {
@@ -59,8 +74,8 @@ function parseCSV(text: string): string[][] {
   return rows;
 }
 
-// Converts "3:00 PM - Saturday, 14 November 2026" into a sortable timestamp
-function parseAppointmentTimestamp(dateTimeStr: string): number {
+// Converts "3:00 PM - Saturday, 14 November 2026" into a Date object
+function parseAppointmentDate(dateTimeStr: string): Date | null {
   const match = dateTimeStr.match(
     /^(\d{1,2}):(\d{2})\s*(AM|PM)\s*-\s*[A-Za-z]+,\s*(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})/i
   );
@@ -69,24 +84,53 @@ function parseAppointmentTimestamp(dateTimeStr: string): number {
     let hours = parseInt(match[1], 10);
     const minutes = parseInt(match[2], 10);
     const meridiem = match[3].toUpperCase();
-    const day = match[4];
-    const month = match[5];
-    const year = match[6];
+    const day = parseInt(match[4], 10);
+    const monthName = match[5].toLowerCase();
+    const year = parseInt(match[6], 10);
 
-    if (meridiem === "PM" && hours !== 12) hours += 12;
-    if (meridiem === "AM" && hours === 12) hours = 0;
+    const monthIndex = MONTH_NAMES.findIndex(
+      (m) => m.toLowerCase() === monthName
+    );
 
-    const parsed = new Date(
-      `${month} ${day}, ${year} ${String(hours).padStart(2, "0")}:${String(
-        minutes
-      ).padStart(2, "0")}:00`
-    ).getTime();
+    if (monthIndex !== -1) {
+      if (meridiem === "PM" && hours !== 12) hours += 12;
+      if (meridiem === "AM" && hours === 12) hours = 0;
 
-    if (!isNaN(parsed)) return parsed;
+      const dateObj = new Date(year, monthIndex, day, hours, minutes, 0);
+      if (!isNaN(dateObj.getTime())) return dateObj;
+    }
   }
 
-  const fallback = Date.parse(dateTimeStr);
-  return isNaN(fallback) ? Number.MAX_SAFE_INTEGER : fallback;
+  const parsedTimestamp = Date.parse(dateTimeStr);
+  if (!isNaN(parsedTimestamp)) {
+    return new Date(parsedTimestamp);
+  }
+
+  return null;
+}
+
+// Converts "3:00 PM - Saturday, 14 November 2026" into a sortable timestamp
+function parseAppointmentTimestamp(dateTimeStr: string): number {
+  const dateObj = parseAppointmentDate(dateTimeStr);
+  return dateObj ? dateObj.getTime() : Number.MAX_SAFE_INTEGER;
+}
+
+// Returns a folder key like "2026-11" and label like "November 2026"
+function getMonthFolderInfo(dateTimeStr: string): {
+  key: string;
+  label: string;
+  sortValue: number;
+} | null {
+  const dateObj = parseAppointmentDate(dateTimeStr);
+  if (!dateObj) return null;
+
+  const year = dateObj.getFullYear();
+  const monthIdx = dateObj.getMonth();
+  const key = `${year}-${String(monthIdx + 1).padStart(2, "0")}`;
+  const label = `${MONTH_NAMES[monthIdx]} ${year}`;
+  const sortValue = year * 100 + monthIdx;
+
+  return { key, label, sortValue };
 }
 
 // Resizes & compresses uploaded image into a persistent base64 data URL so it survives refreshes
@@ -129,6 +173,9 @@ export default function Dashboard() {
     useState<CalendlyBooking | null>(null);
   const [draft, setDraft] = useState("");
   const [copied, setCopied] = useState(false);
+  const [selectedArchiveFolder, setSelectedArchiveFolder] = useState<
+    string | null
+  >(null);
 
   const fetchBookings = useCallback(async () => {
     setSyncingBookings(true);
@@ -167,7 +214,6 @@ export default function Dashboard() {
         .map((row) => {
           const clientName = row[1] || "Client";
           const appointmentTime = row[4] || "TBD";
-          // Use Message ID from Col A if present, otherwise a stable client+time key
           const bookingId =
             row[0]?.trim() ||
             `${clientName.toLowerCase().trim()}_${appointmentTime
@@ -216,13 +262,72 @@ export default function Dashboard() {
     fetchBookings();
   }, [fetchBookings]);
 
+  // Determine current month folder key (e.g. "2026-12")
+  const nowDate = new Date();
+  const currentMonthKey = `${nowDate.getFullYear()}-${String(
+    nowDate.getMonth() + 1
+  ).padStart(2, "0")}`;
+
+  // Split bookings into active/upcoming (current or future month) vs past months
+  const { activeBookings, pastMonthFolders } = useMemo(() => {
+    const active: CalendlyBooking[] = [];
+    const folderMap = new Map<
+      string,
+      { key: string; label: string; sortValue: number; items: CalendlyBooking[] }
+    >();
+
+    bookings.forEach((booking) => {
+      const info = getMonthFolderInfo(booking.appointmentTime);
+      if (!info || info.key >= currentMonthKey) {
+        active.push(booking);
+      } else {
+        const existing = folderMap.get(info.key);
+        if (existing) {
+          existing.items.push(booking);
+        } else {
+          folderMap.set(info.key, {
+            key: info.key,
+            label: info.label,
+            sortValue: info.sortValue,
+            items: [booking],
+          });
+        }
+      }
+    });
+
+    // Most recent past month first (e.g., November 2026 before October 2026)
+    const folders = Array.from(folderMap.values()).sort(
+      (a, b) => b.sortValue - a.sortValue
+    );
+
+    return { activeBookings: active, pastMonthFolders: folders };
+  }, [bookings, currentMonthKey]);
+
+  // Default to the most recent past month folder when folders exist
+  useEffect(() => {
+    if (pastMonthFolders.length === 0) {
+      setSelectedArchiveFolder(null);
+    } else if (
+      !selectedArchiveFolder ||
+      !pastMonthFolders.some((f) => f.key === selectedArchiveFolder)
+    ) {
+      setSelectedArchiveFolder(pastMonthFolders[0].key);
+    }
+  }, [pastMonthFolders, selectedArchiveFolder]);
+
+  const activeFolder = useMemo(
+    () =>
+      pastMonthFolders.find((f) => f.key === selectedArchiveFolder) || null,
+    [pastMonthFolders, selectedArchiveFolder]
+  );
+
   // Filter queue: show only if appointment is within the next 7 days, and hasn't passed yet
   const now = Date.now();
   const sevenDaysFromNow = now + 7 * 24 * 60 * 60 * 1000;
 
-  const queueBookings = bookings.filter((booking) => {
+  const queueBookings = activeBookings.filter((booking) => {
     const apptTime = parseAppointmentTimestamp(booking.appointmentTime);
-    if (isNaN(apptTime)) return true; // Fallback if timestamp unparsable
+    if (isNaN(apptTime)) return true;
     return apptTime >= now && apptTime <= sevenDaysFromNow;
   });
 
@@ -356,11 +461,19 @@ export default function Dashboard() {
     });
   };
 
-  // Summed total of profits from all booking price boxes
-  const totalProfits = bookings.reduce((sum, booking) => {
+  // Summed total of profits for active/upcoming appointments
+  const totalProfits = activeBookings.reduce((sum, booking) => {
     const num = parseFloat(booking.price);
     return sum + (isNaN(num) ? 0 : num);
   }, 0);
+
+  // Summed total of profits for currently selected past month folder
+  const archiveFolderTotal = activeFolder
+    ? activeFolder.items.reduce((sum, booking) => {
+        const num = parseFloat(booking.price);
+        return sum + (isNaN(num) ? 0 : num);
+      }, 0)
+    : 0;
 
   // Format handle cleanly with @ for display and without @ for IG URL
   const formatDisplayHandle = (handle: string) => {
@@ -371,6 +484,102 @@ export default function Dashboard() {
   const getCleanInstagramUsername = (handle: string) => {
     return handle.replace(/^@+/, "").trim();
   };
+
+  const renderBookingCard = (booking: CalendlyBooking) => (
+    <div key={booking.id} className="relative pl-6">
+      {/* Timeline Dot */}
+      <span className="absolute -left-[9px] top-4 w-4 h-4 rounded-full bg-[#FFB5E7] border-2 border-white shadow-sm" />
+
+      <div className="p-4 bg-white border border-slate-200/80 rounded-xl shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
+        {/* Left: Time, Client & Preference */}
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-[#FFB5E7]/40 text-slate-900">
+              {booking.appointmentTime}
+            </span>
+            <span className="font-bold text-slate-900">
+              {booking.clientName}
+            </span>
+            {booking.instagramHandle && (
+              <span className="text-xs font-medium text-slate-500">
+                ({formatDisplayHandle(booking.instagramHandle)})
+              </span>
+            )}
+          </div>
+          <p className="text-sm text-slate-700 pt-1">
+            <span className="font-semibold text-slate-900">
+              Service Preference:{" "}
+            </span>
+            {booking.servicePreference}
+          </p>
+        </div>
+
+        {/* Right: Inspo Photo Dropdown & Price Box */}
+        <div className="flex flex-wrap items-center gap-4 shrink-0">
+          {/* Dropdown for Attaching/Viewing Multiple Inspo Photos */}
+          <details className="relative">
+            <summary className="cursor-pointer list-none px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold text-xs rounded-lg transition-colors flex items-center gap-1.5">
+              <span>
+                {booking.inspoPhotoUrls.length > 0
+                  ? `🖼️ ${booking.inspoPhotoUrls.length} Inspo ${
+                      booking.inspoPhotoUrls.length === 1 ? "Photo" : "Photos"
+                    } ▾`
+                  : "📎 Attach Inspo ▾"}
+              </span>
+            </summary>
+
+            <div className="absolute right-0 mt-2 w-72 p-3 bg-white border border-slate-200 rounded-xl shadow-lg z-10 space-y-2.5">
+              <label className="block text-xs font-semibold text-slate-700">
+                Upload Client Inspo Photos:
+              </label>
+              <input
+                type="file"
+                accept="image/*"
+                multiple
+                onChange={(e) => handlePhotoUpload(booking.id, e)}
+                className="block w-full text-xs text-slate-600 file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-[#FFB5E7] file:text-slate-900 hover:file:bg-[#ffa2e1] cursor-pointer"
+              />
+              {booking.inspoPhotoUrls.length > 0 && (
+                <div className="grid grid-cols-2 gap-2 pt-1 max-h-64 overflow-y-auto">
+                  {booking.inspoPhotoUrls.map((url, idx) => (
+                    <div key={idx} className="relative group">
+                      <img
+                        src={url}
+                        alt={`Client nail inspiration ${idx + 1}`}
+                        className="w-full h-28 object-cover rounded-lg border border-slate-200"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => handleRemovePhoto(booking.id, idx)}
+                        title="Remove photo"
+                        className="absolute top-1 right-1 w-5 h-5 rounded-full bg-slate-900/75 text-white text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </details>
+
+          {/* Price Input Box */}
+          <div className="flex items-center gap-1.5">
+            <label className="text-xs font-semibold text-slate-700">
+              Price ($):
+            </label>
+            <input
+              type="number"
+              placeholder="0.00"
+              value={booking.price}
+              onChange={(e) => handlePriceChange(booking.id, e.target.value)}
+              className="w-24 bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#FFB5E7]"
+            />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 
   return (
     <main className="min-h-screen bg-[#B0FEE8] text-slate-900 p-4 sm:p-8">
@@ -400,7 +609,7 @@ export default function Dashboard() {
               Client Confirmation Queue
             </h2>
             <p className="text-xs text-slate-600">
-              Showing clients with appointments happening within the next 7 days
+              Showing current & upcoming clients with appointments within the next 7 days
             </p>
           </div>
 
@@ -529,14 +738,14 @@ export default function Dashboard() {
       </div>
 
       {/* --- CALENDLY APPOINTMENTS TIMELINE & PROFIT TRACKER --- */}
-      <section className="bg-white/80 backdrop-blur-sm border border-slate-900/10 rounded-xl p-6 shadow-sm">
+      <section className="bg-white/80 backdrop-blur-sm border border-slate-900/10 rounded-xl p-6 shadow-sm mb-8">
         <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h2 className="text-lg font-semibold text-slate-900">
-              Calendly Appointments Timeline
+              Current & Upcoming Appointments
             </h2>
             <p className="text-xs text-slate-600">
-              Synced schedule with client IG usernames, service preferences, inspo photos, & pricing
+              Active schedule for this month & upcoming months with inspo photos & pricing
             </p>
           </div>
 
@@ -554,120 +763,20 @@ export default function Dashboard() {
           <p className="text-sm text-slate-600 py-6 text-center animate-pulse">
             Loading synced Calendly bookings...
           </p>
-        ) : bookings.length === 0 ? (
+        ) : activeBookings.length === 0 ? (
           <p className="text-sm text-slate-500 py-6 text-center">
-            No bookings synced yet. New Calendly appointments will appear here automatically.
+            No appointments scheduled for the current or upcoming months yet.
           </p>
         ) : (
           <div className="relative border-l-2 border-[#FFB5E7] ml-3 space-y-6 pb-2">
-            {bookings.map((booking) => (
-              <div key={booking.id} className="relative pl-6">
-                {/* Timeline Dot */}
-                <span className="absolute -left-[9px] top-4 w-4 h-4 rounded-full bg-[#FFB5E7] border-2 border-white shadow-sm" />
-
-                <div className="p-4 bg-white border border-slate-200/80 rounded-xl shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-4">
-                  {/* Left: Time, Client & Preference */}
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-xs font-bold px-2.5 py-0.5 rounded-full bg-[#FFB5E7]/40 text-slate-900">
-                        {booking.appointmentTime}
-                      </span>
-                      <span className="font-bold text-slate-900">
-                        {booking.clientName}
-                      </span>
-                      {booking.instagramHandle && (
-                        <span className="text-xs font-medium text-slate-500">
-                          ({formatDisplayHandle(booking.instagramHandle)})
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-sm text-slate-700 pt-1">
-                      <span className="font-semibold text-slate-900">
-                        Service Preference:{" "}
-                      </span>
-                      {booking.servicePreference}
-                    </p>
-                  </div>
-
-                  {/* Right: Inspo Photo Dropdown & Price Box */}
-                  <div className="flex flex-wrap items-center gap-4 shrink-0">
-                    {/* Dropdown for Attaching/Viewing Multiple Inspo Photos */}
-                    <details className="relative">
-                      <summary className="cursor-pointer list-none px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold text-xs rounded-lg transition-colors flex items-center gap-1.5">
-                        <span>
-                          {booking.inspoPhotoUrls.length > 0
-                            ? `🖼️ ${booking.inspoPhotoUrls.length} Inspo ${
-                                booking.inspoPhotoUrls.length === 1
-                                  ? "Photo"
-                                  : "Photos"
-                              } ▾`
-                            : "📎 Attach Inspo ▾"}
-                        </span>
-                      </summary>
-
-                      <div className="absolute right-0 mt-2 w-72 p-3 bg-white border border-slate-200 rounded-xl shadow-lg z-10 space-y-2.5">
-                        <label className="block text-xs font-semibold text-slate-700">
-                          Upload Client Inspo Photos:
-                        </label>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          multiple
-                          onChange={(e) => handlePhotoUpload(booking.id, e)}
-                          className="block w-full text-xs text-slate-600 file:mr-2 file:py-1 file:px-2.5 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-[#FFB5E7] file:text-slate-900 hover:file:bg-[#ffa2e1] cursor-pointer"
-                        />
-                        {booking.inspoPhotoUrls.length > 0 && (
-                          <div className="grid grid-cols-2 gap-2 pt-1 max-h-64 overflow-y-auto">
-                            {booking.inspoPhotoUrls.map((url, idx) => (
-                              <div key={idx} className="relative group">
-                                <img
-                                  src={url}
-                                  alt={`Client nail inspiration ${idx + 1}`}
-                                  className="w-full h-28 object-cover rounded-lg border border-slate-200"
-                                />
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    handleRemovePhoto(booking.id, idx)
-                                  }
-                                  title="Remove photo"
-                                  className="absolute top-1 right-1 w-5 h-5 rounded-full bg-slate-900/75 text-white text-xs flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
-                                >
-                                  ×
-                                </button>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    </details>
-
-                    {/* Price Input Box */}
-                    <div className="flex items-center gap-1.5">
-                      <label className="text-xs font-semibold text-slate-700">
-                        Price ($):
-                      </label>
-                      <input
-                        type="number"
-                        placeholder="0.00"
-                        value={booking.price}
-                        onChange={(e) =>
-                          handlePriceChange(booking.id, e.target.value)
-                        }
-                        className="w-24 bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-sm font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#FFB5E7]"
-                      />
-                    </div>
-                  </div>
-                </div>
-              </div>
-            ))}
+            {activeBookings.map(renderBookingCard)}
           </div>
         )}
 
         {/* Bottom Summed Total of Profits */}
         <div className="mt-6 pt-4 border-t border-slate-200 flex justify-between items-center">
           <span className="text-sm font-semibold text-slate-700">
-            Total Estimated Profits ({bookings.length} Appointments)
+            Total Estimated Profits ({activeBookings.length} Active Appointments)
           </span>
           <div className="px-4 py-2 bg-[#FFB5E7] rounded-xl shadow-sm">
             <span className="text-lg font-extrabold text-slate-900">
@@ -676,6 +785,72 @@ export default function Dashboard() {
           </div>
         </div>
       </section>
+
+      {/* --- PAST APPOINTMENTS ARCHIVE BY MONTH --- */}
+      {pastMonthFolders.length > 0 && (
+        <section className="bg-white/80 backdrop-blur-sm border border-slate-900/10 rounded-xl p-6 shadow-sm">
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-4">
+            <div>
+              <h2 className="text-lg font-semibold text-slate-900">
+                Past Appointments Archive
+              </h2>
+              <p className="text-xs text-slate-600">
+                Select a past month folder to review completed appointments, inspo photos, & totals
+              </p>
+            </div>
+
+            {/* Month Folder Tabs */}
+            <div className="flex flex-wrap gap-2">
+              {pastMonthFolders.map((folder) => {
+                const isSelected = folder.key === selectedArchiveFolder;
+                return (
+                  <button
+                    key={folder.key}
+                    type="button"
+                    onClick={() => setSelectedArchiveFolder(folder.key)}
+                    className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-sm flex items-center gap-1.5 ${
+                      isSelected
+                        ? "bg-slate-900 text-white"
+                        : "bg-[#FFB5E7]/50 hover:bg-[#FFB5E7] text-slate-900"
+                    }`}
+                  >
+                    <span>📁 {folder.label}</span>
+                    <span
+                      className={`px-1.5 py-0.5 rounded-full text-[11px] ${
+                        isSelected
+                          ? "bg-white/20 text-white"
+                          : "bg-white/70 text-slate-800"
+                      }`}
+                    >
+                      {folder.items.length}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {activeFolder && (
+            <>
+              <div className="relative border-l-2 border-slate-300 ml-3 space-y-6 pb-2">
+                {activeFolder.items.map(renderBookingCard)}
+              </div>
+
+              <div className="mt-6 pt-4 border-t border-slate-200 flex justify-between items-center">
+                <span className="text-sm font-semibold text-slate-700">
+                  {activeFolder.label} Total ({activeFolder.items.length}{" "}
+                  Appointments)
+                </span>
+                <div className="px-4 py-2 bg-slate-200 rounded-xl shadow-sm">
+                  <span className="text-lg font-extrabold text-slate-900">
+                    ${archiveFolderTotal.toFixed(2)}
+                  </span>
+                </div>
+              </div>
+            </>
+          )}
+        </section>
+      )}
     </main>
   );
 }
